@@ -1,6 +1,7 @@
 package localproxy
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -9,18 +10,20 @@ import (
 	"log/slog"
 	"net"
 	"slices"
+	"strings"
 	"time"
 )
 
 const (
-	socks5Version           = 0x05
-	methodNoAuth            = 0x00
-	statusSuccess           = 0x00
-	statusGeneralFailure    = 0x01
-	methodUsernamePass      = 0x02
-	statusHostUnreachable   = 0x04
-	statusConnectionRefused = 0x05
-	methodNoAcceptable      = 0xFF
+	socks5Version            = 0x05
+	methodNoAuth             = 0x00
+	statusSuccess            = 0x00
+	statusGeneralFailure     = 0x01
+	methodUsernamePass       = 0x02
+	statusNetworkUnreachable = 0x03
+	statusHostUnreachable    = 0x04
+	statusConnectionRefused  = 0x05
+	methodNoAcceptable       = 0xFF
 )
 
 var (
@@ -65,9 +68,7 @@ func (l *Local) handleConn(client net.Conn) {
 	// _ = client.SetReadDeadline(time.Time{}) // clear deadline
 	if err != nil {
 		l.Logger.Error("SOCKS greeting failed", "err", err)
-		reply := []byte{socks5Version, methodNoAcceptable}
-		client.Write(reply) // best effort to reply with "no acceptable methods"
-
+		writeClient(client, methodNoAcceptable) // best effort to reply with "no acceptable methods"
 		return
 	}
 
@@ -77,36 +78,42 @@ func (l *Local) handleConn(client net.Conn) {
 	host, port, err := readConnectRequest(client)
 	if err != nil {
 		l.Logger.Error("read connect request failed", "err", err)
-		reply := []byte{socks5Version, statusGeneralFailure}
-		client.Write(reply)
+		writeClient(client, statusGeneralFailure)
 		return
 	}
 	l.Logger.Info("connect request", "host", host, "port", port)
-	// if err != nil {
-	//
-	// 	return
-	// }
-	// upstream, err := net.Dial("tcp", dest)
-	// if err != nil {
-	// 	writeConnectReply(client, replyHostUnreachable) // map dial errors
-	// 	return
-	// }
-	// defer upstream.Close()
-	// writeConnectReply(client, replySuccess) // 05 00 00 01 00 00 00 00 00 00
-	// go io.Copy(upstream, client)
-	// io.Copy(client, upstream)
 
 	server, err := net.Dial("tcp", "localhost:8888")
 	if err != nil {
 		l.Logger.Error("upstream dial failed", "client", remote, "upstream", "localhost:8888", "err", err)
-		reply := []byte{socks5Version, statusHostUnreachable}
-		client.Write(reply)
+		writeClient(client, statusHostUnreachable)
 		return
 	}
 	defer server.Close()
 
-	reply := []byte{socks5Version, statusSuccess}
-	client.Write(reply)
+	_, err = fmt.Fprintf(server, "CONNECT %s %d\n", host, port)
+	if err != nil {
+		l.Logger.Error("write connect request to upstream failed", "client", remote, "upstream", "localhost:8888", "err", err)
+		writeClient(client, statusNetworkUnreachable)
+		return
+	}
+
+	br := bufio.NewReader(server)
+	ack, err := br.ReadString('\n')
+	if err != nil {
+		l.Logger.Error("read connect reply from upstream failed", "client", remote, "upstream", "localhost:8888", "err", err)
+		writeClient(client, statusGeneralFailure)
+		return
+	}
+
+	if strings.TrimSpace(ack) == "OK" {
+		l.Logger.Info("upstream connection established", "client", remote, "upstream", "localhost:8888")
+		writeClient(client, statusSuccess)
+	} else {
+		l.Logger.Info("upstream connection failed", "client", remote, "upstream", "localhost:8888", "ack", ack)
+		writeClient(client, statusHostUnreachable)
+		return
+	}
 
 	go io.Copy(server, client)
 	io.Copy(client, server)
@@ -153,10 +160,7 @@ func readMethods(r io.Reader, header []byte) ([]byte, error) {
 }
 
 const (
-	cmdConnect      = 0x01
-	cmdBind         = 0x02
-	cmdUDPAssociate = 0x03
-
+	cmdConnect = 0x01
 	atypIPv4   = 0x01
 	atypDomain = 0x03
 	atypIPv6   = 0x04
@@ -173,9 +177,6 @@ func readConnectRequest(r io.Reader) (host string, port uint16, err error) {
 	}
 	if header[1] != cmdConnect {
 		return "", 0, fmt.Errorf("unsupported command: %d", header[1])
-	}
-	if header[2] != 0x00 {
-		return "", 0, errors.New("non-zero reserved byte in connect request")
 	}
 
 	host, err = readAddress(r, header[3])
@@ -226,4 +227,10 @@ func readAddress(r io.Reader, atyp byte) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported address type: %d", atyp)
 	}
+}
+
+func writeClient(w io.Writer, status byte) error {
+	reply := []byte{socks5Version, status}
+	_, err := w.Write(reply)
+	return err
 }
